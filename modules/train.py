@@ -19,6 +19,41 @@ def sft_step(tok, model, prompt: str, target: str, lr: float, steps: int, mem=No
                 model.gradient_checkpointing_enable()
             except Exception:
                 pass
+        if hasattr(model, "enable_input_require_grads"):
+            try:
+                model.enable_input_require_grads()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # If no parameters are trainable (e.g., no LoRA injected yet), inject and enable adapters
+    try:
+        if not any(p.requires_grad for _n, p in model.named_parameters()):
+            try:
+                r = int(os.environ.get("SELFPLAY_ADAPTER_R", "8") or 8)
+            except Exception:
+                r = 8
+            try:
+                alpha = int(os.environ.get("SELFPLAY_ADAPTER_ALPHA", "16") or 16)
+            except Exception:
+                alpha = 16
+            try:
+                _inject_lora(model, r=r, alpha=alpha)
+                _patch_forwards(model)
+            except Exception:
+                pass
+            try:
+                for n, p in model.named_parameters():
+                    is_custom = (".A" in n) or (".B" in n)
+                    is_peft = ("lora_" in n) or ("loramodule" in n.lower())
+                    if is_custom or is_peft:
+                        p.requires_grad_(True)
+                    else:
+                        p.requires_grad_(False)
+                _set_lora_enabled(model, True)
+            except Exception:
+                pass
     except Exception:
         pass
     # Ensure LoRA adapters exist, are enabled, and only A/B are trainable; refresh optimizer
@@ -536,18 +571,35 @@ def _enable_lora_train_only(model: torch.nn.Module) -> None:
 
 def _token_logprobs(tok, model, prompt: str, completion: str, *, requires_grad: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     device = next(model.parameters()).device
+    # Cap sequence length to avoid excessive activations
+    try:
+        max_len = int(os.environ.get("SELFPLAY_TRAIN_MAX_LEN", "2048") or 2048)
+    except Exception:
+        max_len = 2048
     full = (prompt or "") + (completion or "")
-    enc = tok(full, return_tensors="pt")
+    enc = tok(full, return_tensors="pt", truncation=True, max_length=int(max_len))
     enc = {k: v.to(device) for k, v in enc.items()}
+    # Compute with or without grad, but prefer autocast on CUDA
+    _dtype = next(model.parameters()).dtype
     if requires_grad:
-        out = model(**enc)
+        if device.type == "cuda" and _dtype in (getattr(torch, "float16"), getattr(torch, "bfloat16")):
+            with _autocast_cuda(_dtype):
+                out = model(**enc)
+        else:
+            out = model(**enc)
         logits = out.logits  # (1, T, V)
     else:
-        with torch.no_grad():
-            out = model(**enc)
-            logits = out.logits  # (1, T, V)
+        if device.type == "cuda" and _dtype in (getattr(torch, "float16"), getattr(torch, "bfloat16")):
+            with torch.no_grad():
+                with _autocast_cuda(_dtype):
+                    out = model(**enc)
+        else:
+            with torch.no_grad():
+                out = model(**enc)
+        logits = out.logits  # (1, T, V)
     ids = enc["input_ids"][0]
-    prompt_len = len(tok(prompt, return_tensors="pt")["input_ids"][0])
+    # Use same cap for prompt length computation to align indices
+    prompt_len = len(tok(prompt, return_tensors="pt", truncation=True, max_length=int(max_len))["input_ids"][0])
     target_ids = ids[prompt_len:]
     logits_shifted = logits[:, prompt_len - 1 : -1, :]
     logprobs = logits_shifted.log_softmax(-1)[0]
@@ -817,6 +869,74 @@ def combined_step(
     except Exception:
         pass
     device = next(model.parameters()).device
+    # Reduce training-time memory: disable KV cache and enable gradient checkpointing
+    try:
+        if hasattr(model, "config"):
+            try:
+                setattr(model.config, "use_cache", False)
+            except Exception:
+                pass
+        if hasattr(model, "generation_config") and getattr(model, "generation_config") is not None:
+            try:
+                setattr(model.generation_config, "use_cache", False)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        if hasattr(model, "gradient_checkpointing_enable"):
+            try:
+                model.gradient_checkpointing_enable()
+            except Exception:
+                pass
+        if hasattr(model, "enable_input_require_grads"):
+            try:
+                model.enable_input_require_grads()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # Ensure LoRA adapters exist and only adapter params are trainable
+    try:
+        def _has_any_lora(m: torch.nn.Module) -> bool:
+            try:
+                for _n, _mm in m.named_modules():
+                    if isinstance(_mm, torch.nn.Linear) and hasattr(_mm, "A") and hasattr(_mm, "B"):
+                        return True
+            except Exception:
+                pass
+            try:
+                for _n, _p in m.named_parameters():
+                    if ("lora_" in _n) or ("loramodule" in _n.lower()):
+                        return True
+            except Exception:
+                pass
+            return False
+        if not _has_any_lora(model):
+            try:
+                r = int(os.environ.get("SELFPLAY_ADAPTER_R", "8") or 8)
+            except Exception:
+                r = 8
+            try:
+                alpha = int(os.environ.get("SELFPLAY_ADAPTER_ALPHA", "16") or 16)
+            except Exception:
+                alpha = 16
+            try:
+                _inject_lora(model, r=r, alpha=alpha)
+                _patch_forwards(model)
+            except Exception:
+                pass
+        # Enable only LoRA params (custom or PEFT) and freeze base
+        enabled = 0
+        for n, p in model.named_parameters():
+            is_custom = (".A" in n) or (".B" in n)
+            is_peft = ("lora_" in n) or ("loramodule" in n.lower())
+            if is_custom or is_peft:
+                p.requires_grad_(True)
+                enabled += 1
+            else:
+                p.requires_grad_(False)
+        _set_lora_enabled(model, True)
+    except Exception:
+        pass
     opt = getattr(model, "_combo_opt", None)
     if opt is None:
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=float(lr), weight_decay=0.01)
@@ -833,61 +953,63 @@ def combined_step(
             except Exception:
                 pass
 
-    total_loss = torch.tensor(0.0, device=device)
+    # Accumulate grads component-wise to keep graphs small; track totals as floats
     out: Dict[str, float] = {"sft": 0.0, "dpo": 0.0, "ctr": 0.0, "ppo": 0.0, "total": 0.0}
+    total_val: float = 0.0
 
     # SFT component
     if sft and w["sft"] > 0.0:
         lp_s, _ = _token_logprobs(tok, model, prompt, sft, requires_grad=True)
-        # Negative log-likelihood per token
         n_tokens = max(1, int(lp_s.numel()))
         sft_loss = - lp_s.sum() / float(n_tokens)
-        total_loss = total_loss + float(w["sft"]) * sft_loss
+        (float(w["sft"]) * sft_loss).backward()
         try:
             out["sft"] = float(sft_loss.detach().item())
+            total_val += float(w["sft"]) * out["sft"]
         except Exception:
             pass
 
     # Preference pairs (DPO-style)
     if pref_pairs and w["dpo"] > 0.0:
-        dpo_losses: List[torch.Tensor] = []
+        dpo_vals: List[float] = []
         for (good, bad) in pref_pairs:
             if (not good) or (not bad) or good == bad:
                 continue
             lp_g, _ = _token_logprobs(tok, model, prompt, good, requires_grad=True)
             lp_b, _ = _token_logprobs(tok, model, prompt, bad, requires_grad=True)
             pref_margin = (lp_g.sum() - lp_b.sum())
-            dpo_losses.append(torch.nn.functional.softplus(- float(beta) * pref_margin))
-        if dpo_losses:
-            dpo_loss = torch.stack(dpo_losses).mean()
-            total_loss = total_loss + float(w["dpo"]) * dpo_loss
+            dpo_loss = torch.nn.functional.softplus(- float(beta) * pref_margin)
+            (float(w["dpo"]) * dpo_loss).backward()
             try:
-                out["dpo"] = float(dpo_loss.detach().item())
+                dpo_vals.append(float(dpo_loss.detach().item()))
             except Exception:
                 pass
+        if dpo_vals:
+            out["dpo"] = float(sum(dpo_vals) / len(dpo_vals))
+            total_val += float(w["dpo"]) * out["dpo"]
 
     # Contrastive on negatives (margin - CE)
     if negatives and w["ctr"] > 0.0:
-        ctr_losses: List[torch.Tensor] = []
+        ctr_vals: List[float] = []
         for neg in negatives:
             if not neg:
                 continue
             lp_n, _ = _token_logprobs(tok, model, prompt, neg, requires_grad=True)
             n_tokens = max(1, int(lp_n.numel()))
             base_ce = - lp_n.sum() / float(n_tokens)
-            ctr_losses.append(torch.relu(float(margin) - base_ce))
-        if ctr_losses:
-            ctr_loss = torch.stack(ctr_losses).mean()
-            total_loss = total_loss + float(w["ctr"]) * ctr_loss
+            ctr_loss = torch.relu(float(margin) - base_ce)
+            (float(w["ctr"]) * ctr_loss).backward()
             try:
-                out["ctr"] = float(ctr_loss.detach().item())
+                ctr_vals.append(float(ctr_loss.detach().item()))
             except Exception:
                 pass
+        if ctr_vals:
+            out["ctr"] = float(sum(ctr_vals) / len(ctr_vals))
+            total_val += float(w["ctr"]) * out["ctr"]
 
     # PPO-lite component (single completion)
     if ppo_completion and w["ppo"] > 0.0:
         lp_p, _ = _token_logprobs(tok, model, prompt, ppo_completion, requires_grad=True)
-        # Advantage can be provided via weights dict key 'ppo_adv'; default 0.0 if missing
         adv = 0.0
         try:
             if isinstance(weights, dict) and ("ppo_adv" in weights):
@@ -903,20 +1025,17 @@ def combined_step(
             except Exception:
                 kl_loss = torch.tensor(0.0, device=device)
         ppo_loss = pg_loss + kl_loss
-        total_loss = total_loss + float(w["ppo"]) * ppo_loss
+        (float(w["ppo"]) * ppo_loss).backward()
         try:
             out["ppo"] = float(ppo_loss.detach().item())
+            total_val += float(w["ppo"]) * out["ppo"]
         except Exception:
             pass
 
-    total_loss.backward()
     try:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     except Exception:
         pass
     opt.step()
-    try:
-        out["total"] = float(total_loss.detach().item())
-    except Exception:
-        pass
+    out["total"] = float(total_val)
     return out

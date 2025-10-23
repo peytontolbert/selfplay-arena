@@ -75,38 +75,13 @@ def load_seed(cfg: Dict[str, Any]) -> Tuple[Any, Any]:
             adapter_dir = ""
     # Optional direct HF load if requested
     if bool(cfg.get("direct_model", False)):
-        _cache_dir = None
-        try:
-            _cache_dir = str(get_models_root())
-        except Exception:
-            _cache_dir = None
-        tok = AutoTokenizer.from_pretrained(cfg["model_name"], **({"cache_dir": _cache_dir} if _cache_dir else {}))  # type: ignore
-        try:
-            if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token_id", None) is not None:
-                tok.pad_token_id = tok.eos_token_id  # type: ignore[attr-defined]
-        except Exception:
-            pass
-        # Prefer GPU with sharded placement and BF16/FP16 when available
-        device_map, max_memory = _build_device_map_and_max_memory()
-        # dtype heuristic: BF16 if supported, else FP16 on CUDA
-        torch_dtype = None
-        if torch.cuda.is_available():
-            try:
-                if hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
-                    torch_dtype = torch.bfloat16
-                else:
-                    torch_dtype = torch.float16
-            except Exception:
-                torch_dtype = torch.float16
-        model = AutoModelForCausalLM.from_pretrained(  # type: ignore
-            cfg["model_name"],
-            device_map=device_map,
-            max_memory=max_memory,
-            torch_dtype=torch_dtype,
-            low_cpu_mem_usage=True,
-            **({"cache_dir": _cache_dir} if _cache_dir else {})
-        )
-        # If adapter present, attach via AdapterCache for consistency
+        # Centralize on HFClient for consistent loading, device map, dtype, and caching
+        from modules.hf_client import HFClient  # type: ignore
+        _device_map, max_memory = _build_device_map_and_max_memory()
+        client = HFClient(model_id=cfg["model_name"], device_map=os.environ.get("HF_DEVICE_MAP", "auto"), max_memory=max_memory)
+        # Optionally attach adapter via AdapterCache for consistency
+        tok = client.tokenizer
+        model = client.model
         try:
             if adapter_dir:
                 tok, model = AdapterCache.get(cfg["model_name"], adapter_dir)

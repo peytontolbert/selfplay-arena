@@ -8,7 +8,7 @@ _MODEL_CACHE: Dict[str, "HFClient"] = {}
 
 
 class HFClient:
-	def __init__(self, model_id: str = "meta-llama/Llama-3.1-8B-Instruct", device_map: Optional[str] = "auto", torch_dtype: Optional[str] = None) -> None:
+	def __init__(self, model_id: str = "meta-llama/Llama-3.1-8B-Instruct", device_map: Optional[str] = "auto", torch_dtype: Optional[str] = None, max_memory: Optional[Dict[Any, str]] = None) -> None:
 		try:
 			import torch  # type: ignore
 			from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
@@ -46,19 +46,25 @@ class HFClient:
 			except Exception:
 				dtype = torch.float16
 		try:
+			extra_args: Dict[str, Any] = ({"cache_dir": cache_dir} if cache_dir else {})
+			if max_memory is not None:
+				extra_args["max_memory"] = max_memory
 			self.model = AutoModelForCausalLM.from_pretrained(
 				model_id,
 				device_map=env_device_map,
 				torch_dtype=dtype,
-				**({"cache_dir": cache_dir} if cache_dir else {})
+				**extra_args
 			)
 		except Exception as e:
 			# Graceful low-memory fallback: load on CPU if CUDA OOM or device map fails
 			try:
+				extra_args = ({"cache_dir": cache_dir} if cache_dir else {})  # type: ignore[assignment]
+				if max_memory is not None:
+					extra_args["max_memory"] = max_memory  # type: ignore[index]
 				self.model = AutoModelForCausalLM.from_pretrained(
 					model_id,
 					device_map="cpu",
-					**({"cache_dir": cache_dir} if cache_dir else {})
+					**extra_args
 				)
 			except Exception as e2:
 				raise e

@@ -4,11 +4,6 @@ import torch
 from collections import Counter
 from modules.hf_client import HFClient  # type: ignore
 from modules.utils.prompt_logger import get_prompt_logger  # type: ignore
-from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
-from transformers.generation.logits_process import (  # type: ignore
-    LogitsProcessor,
-    LogitsProcessorList,
-)
 from modules.adapter_cache import AdapterCache  # type: ignore
 
 import os

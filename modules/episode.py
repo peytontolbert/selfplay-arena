@@ -20,7 +20,7 @@ from .tasks_bank import (
     task_hash,
     summarize_tests,
 )
-from .train import contrastive_step, sft_step, dpo_step, kto_step, ul2_span_corruption_loss, ppo_lite_step, combined_step
+from .train import contrastive_step, sft_step, dpo_step, kto_step, ul2_span_corruption_loss, ppo_lite_step, combined_step, _enable_lora_train_only
 from .tasks_bank import task_bank_update_assim, task_bank_load
 from .healing import is_disallowed, heal_code
 from .hints import generate_hints
@@ -373,24 +373,9 @@ def _load_ref_model_for_ppo(model: torch.nn.Module, cfg: Dict[str, Any]) -> torc
         # Import here to avoid importing HF at module import time
         # Use shared HF client to keep loading logic consistent and cached
         from modules.hf_client import HFClient  # type: ignore
-        client_ref = HFClient.get_cached(name)
+        # Reuse HFClient with optional max_memory to respect PPO ref placement
+        client_ref = HFClient(model_id=name, device_map=os.environ.get("HF_DEVICE_MAP", "auto"), torch_dtype=None, max_memory=max_memory)
         ref = client_ref.model
-        if max_memory:
-            try:
-                # If a device map/max_memory policy is provided, reinit a model instance respecting it
-                from transformers import AutoModelForCausalLM  # type: ignore
-                from .paths import get_models_root  # type: ignore
-                _cache_dir = str(get_models_root())
-                ref = AutoModelForCausalLM.from_pretrained(  # type: ignore
-                    name,
-                    device_map=("auto" if torch.cuda.is_available() else None),
-                    max_memory=max_memory,
-                    torch_dtype=torch_dtype,
-                    low_cpu_mem_usage=True,
-                    **({"cache_dir": _cache_dir} if _cache_dir else {})
-                ).eval()
-            except Exception:
-                pass
         ref.eval()
         for p in ref.parameters():
             p.requires_grad_(False)
@@ -828,6 +813,11 @@ def episode_loop(cfg: Dict[str, Any]) -> None:
                 _ = load_adapters(model, ckpt_p)
             except Exception:
                 pass
+        # Ensure adapters (custom or PEFT) are set trainable for training steps
+        try:
+            _enable_lora_train_only(model)
+        except Exception:
+            pass
     except Exception:
         pass
     # Log trainable parameter count and adapter rank once

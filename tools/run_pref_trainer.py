@@ -5,8 +5,6 @@ import os
 from typing import Dict, Any
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
-
 from modules.paths import data_path
 from modules.train import dpo_step, kto_step
 from modules.lora import _inject_lora, _patch_forwards, _set_lora_enabled
